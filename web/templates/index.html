@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>자리비움 모니터링</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { 
+            font-family: 'Segoe UI', sans-serif; 
+            background: #1a1a2e; 
+            color: #eee;
+            padding: 20px;
+        }
+        h1 { 
+            text-align: center; 
+            margin-bottom: 20px;
+            color: #00d4ff;
+        }
+        .header-nav {
+            text-align: center;
+            margin-bottom: 20px;
+        }
+        .btn-admin {
+            display: inline-block;
+            padding: 10px 20px;
+            background: #4a4a6a;
+            color: white;
+            text-decoration: none;
+            border-radius: 5px;
+            font-size: 14px;
+            transition: all 0.3s;
+        }
+        .btn-admin:hover {
+            background: #5a5a7a;
+        }
+        .summary {
+            display: flex;
+            justify-content: center;
+            gap: 30px;
+            margin-bottom: 30px;
+        }
+        .summary-card {
+            background: #16213e;
+            padding: 20px 40px;
+            border-radius: 10px;
+            text-align: center;
+        }
+        .summary-card .number {
+            font-size: 48px;
+            font-weight: bold;
+        }
+        .summary-card.present .number { color: #00ff88; }
+        .summary-card.absent .number { color: #ff4757; }
+        
+        .nvr-section {
+            margin-bottom: 30px;
+        }
+        .nvr-title {
+            font-size: 20px;
+            margin-bottom: 15px;
+            padding: 10px;
+            background: #0f3460;
+            border-radius: 5px;
+        }
+        .channel-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 10px;
+        }
+        .channel-card {
+            background: #16213e;
+            padding: 15px;
+            border-radius: 8px;
+            border-left: 4px solid #666;
+            transition: all 0.3s;
+        }
+        .channel-card.present { border-left-color: #00ff88; }
+        .channel-card.absent { border-left-color: #ff4757; }
+        .channel-card .ch-num {
+            font-size: 14px;
+            color: #888;
+        }
+        .channel-card .location {
+            font-size: 16px;
+            font-weight: bold;
+            margin: 5px 0;
+        }
+        .channel-card .status {
+            font-size: 14px;
+            padding: 3px 8px;
+            border-radius: 3px;
+            display: inline-block;
+        }
+        .channel-card .status.present { 
+            background: rgba(0,255,136,0.2); 
+            color: #00ff88;
+        }
+        .channel-card .status.absent { 
+            background: rgba(255,71,87,0.2); 
+            color: #ff4757;
+        }
+        .channel-card .time {
+            font-size: 12px;
+            color: #888;
+            margin-top: 5px;
+        }
+        
+        .stats-section {
+            margin-top: 30px;
+        }
+        .stats-table {
+            width: 100%;
+            border-collapse: collapse;
+            background: #16213e;
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        .stats-table th, .stats-table td {
+            padding: 12px;
+            text-align: left;
+            border-bottom: 1px solid #0f3460;
+        }
+        .stats-table th {
+            background: #0f3460;
+        }
+        
+        .update-time {
+            text-align: center;
+            color: #666;
+            margin-top: 20px;
+            font-size: 14px;
+        }
+    </style>
+</head>
+<body>
+    <h1>🖥️ 자리비움 모니터링 시스템</h1>
+    
+    <div class="header-nav">
+        <a href="/admin" class="btn-admin">⚙️ 관리자 페이지</a>
+    </div>
+    
+    <div class="summary">
+        <div class="summary-card present">
+            <div class="number" id="present-count">-</div>
+            <div>자리에 있음</div>
+        </div>
+        <div class="summary-card absent">
+            <div class="number" id="absent-count">-</div>
+            <div>자리비움</div>
+        </div>
+    </div>
+    
+    <div id="nvr-container"></div>
+    
+    <div class="stats-section">
+        <h2 style="margin-bottom: 15px;">📊 오늘 자리비움 통계 (직원별)</h2>
+        <table class="stats-table">
+            <thead>
+                <tr>
+                    <th>직원명</th>
+                    <th>위치</th>
+                    <th>채널</th>
+                    <th>총 자리비움 시간</th>
+                    <th>횟수</th>
+                </tr>
+            </thead>
+            <tbody id="stats-body"></tbody>
+        </table>
+    </div>
+    
+    <div class="update-time">
+        마지막 업데이트: <span id="last-update">-</span>
+    </div>
+
+    <script>
+        function formatTime(isoString) {
+            if (!isoString) return '-';
+            const d = new Date(isoString);
+            return d.toLocaleTimeString('ko-KR');
+        }
+        
+        function formatDuration(seconds) {
+            if (!seconds) return '0분';
+            const mins = Math.floor(seconds / 60);
+            const hrs = Math.floor(mins / 60);
+            if (hrs > 0) {
+                return `${hrs}시간 ${mins % 60}분`;
+            }
+            return `${mins}분`;
+        }
+        
+        async function updateStatus() {
+            try {
+                const res = await fetch('/api/status');
+                const data = await res.json();
+                
+                // 그룹화 (등록된 직원만)
+                const grouped = {};
+                let presentCount = 0;
+                let absentCount = 0;
+                
+                data.status.forEach(s => {
+                    if (!grouped[s.nvr_id]) grouped[s.nvr_id] = [];
+                    grouped[s.nvr_id].push(s);
+                    if (s.is_present) presentCount++;
+                    else absentCount++;
+                });
+                
+                // 카운트 업데이트
+                document.getElementById('present-count').textContent = presentCount;
+                document.getElementById('absent-count').textContent = absentCount;
+                
+                // NVR별 렌더링
+                const container = document.getElementById('nvr-container');
+                container.innerHTML = '';
+                
+                Object.entries(grouped).forEach(([nvrId, channels]) => {
+                    // 등록된 직원이 있는 NVR만 표시
+                    if (channels.length === 0) return;
+                    
+                    const section = document.createElement('div');
+                    section.className = 'nvr-section';
+                    
+                    const nvrNames = {
+                        'NVR1': '6층/7층/서버실',
+                        'NVR2': '8층'
+                    };
+                    
+                    section.innerHTML = `
+                        <div class="nvr-title">${nvrId} - ${nvrNames[nvrId] || ''} (등록 직원: ${channels.length}명)</div>
+                        <div class="channel-grid">
+                            ${channels.map(ch => `
+                                <div class="channel-card ${ch.is_present ? 'present' : 'absent'}">
+                                    <div class="ch-num">CH ${ch.channel} - ${ch.employee_name}</div>
+                                    <div class="location">${ch.location || '-'}</div>
+                                    <div class="status ${ch.is_present ? 'present' : 'absent'}">
+                                        ${ch.is_present ? '✓ 자리에 있음' : '✗ 자리비움'}
+                                    </div>
+                                    <div class="time">
+                                        ${ch.is_present 
+                                            ? '마지막 확인: ' + formatTime(ch.last_seen)
+                                            : '비움 시작: ' + formatTime(ch.absence_start)}
+                                    </div>
+                                </div>
+                            `).join('')}
+                        </div>
+                    `;
+                    container.appendChild(section);
+                });
+                
+                document.getElementById('last-update').textContent = 
+                    new Date().toLocaleString('ko-KR');
+                    
+            } catch (e) {
+                console.error('상태 업데이트 실패:', e);
+            }
+        }
+        
+        async function updateStats() {
+            try {
+                const res = await fetch('/api/daily');
+                const data = await res.json();
+                
+                const tbody = document.getElementById('stats-body');
+                
+                if (data.stats.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center">오늘 기록 없음</td></tr>';
+                    return;
+                }
+                
+                tbody.innerHTML = data.stats.map(s => `
+                    <tr>
+                        <td><strong>${s.employee_name}</strong></td>
+                        <td>${s.location || '-'}</td>
+                        <td><small>${s.channels}</small></td>
+                        <td>${formatDuration(s.total_absence_seconds)}</td>
+                        <td>${s.absence_count}회</td>
+                    </tr>
+                `).join('');
+                
+            } catch (e) {
+                console.error('통계 업데이트 실패:', e);
+            }
+        }
+        
+        // 초기 로드
+        updateStatus();
+        updateStats();
+        
+        // 5초마다 상태 갱신, 30초마다 통계 갱신
+        setInterval(updateStatus, 5000);
+        setInterval(updateStats, 30000);
+    </script>
+</body>
+</html>

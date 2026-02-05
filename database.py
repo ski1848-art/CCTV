@@ -1,622 +1,596 @@
 """
-============================================
-CCTV 직원 자리 이탈 감지 시스템 - 데이터베이스 모듈
-============================================
-SQLite를 사용한 데이터 저장 및 조회 기능 제공
-
-테이블 구조:
-- users: 직원 정보
-- cameras: CCTV 카메라 정보
-- seats: ROI(자리) 좌표 정보
-- logs: 이탈 로그 기록
+데이터베이스 모듈 - 자리비움 기록 저장
+SQLite (로컬) / PostgreSQL (클라우드) 둘 다 지원
 """
 
-import sqlite3
 import os
-from datetime import datetime
-from typing import List, Tuple, Optional, Dict, Any
-import logging
-
-# ============================================
-# 상수 정의
-# ============================================
-DB_PATH = "cctv_monitor.db"  # 데이터베이스 파일 경로
-
-# 로거 설정
-logger = logging.getLogger(__name__)
+from datetime import datetime, date
+from typing import Optional, List, Dict
+from config import DATABASE
 
 
-# ============================================
-# 데이터베이스 연결 관리
-# ============================================
-def get_connection() -> sqlite3.Connection:
-    """
-    SQLite 데이터베이스 연결을 반환합니다.
-    
-    Returns:
-        sqlite3.Connection: 데이터베이스 연결 객체
-    
-    Note:
-        - timeout=30.0: 30개 스레드 동시 접근 시 락 대기 (최대 30초)
-        - check_same_thread=False: 멀티스레드 환경에서 안전하게 사용
-    """
-    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row  # 딕셔너리 형태로 결과 반환
-    return conn
-
-
-# ============================================
-# 테이블 초기화
-# ============================================
-def init_db() -> None:
-    """
-    데이터베이스 테이블을 초기화합니다.
-    테이블이 없으면 생성하고, 이미 있으면 유지합니다.
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        # 직원 정보 테이블
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,                    -- 직원 이름
-                employee_id TEXT UNIQUE,               -- 사번 (선택)
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+class AttendanceDB:
+    def __init__(self, db_url: str = None):
+        """
+        db_url: PostgreSQL URL 또는 SQLite 파일 경로
+        환경변수 DATABASE_URL이 있으면 PostgreSQL, 없으면 SQLite 사용
+        """
+        self.db_url = db_url or os.environ.get("DATABASE_URL") or DATABASE.get("path", "attendance.db")
+        self.is_postgres = self.db_url.startswith("postgres")
         
-        # 카메라 정보 테이블
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS cameras (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,                    -- 카메라 이름/위치
-                rtsp_url TEXT NOT NULL,                -- RTSP 스트림 URL
-                status TEXT DEFAULT 'active',          -- 상태 (active/inactive)
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        
-        # ROI(자리) 좌표 테이블
-        # 하나의 카메라에 여러 자리(ROI)가 있을 수 있음
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS seats (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                camera_id INTEGER NOT NULL,            -- 연결된 카메라 ID
-                user_id INTEGER,                       -- 배정된 직원 ID (NULL 가능)
-                seat_name TEXT,                        -- 자리 이름 (선택)
-                x1 INTEGER NOT NULL,                   -- ROI 좌상단 X 좌표
-                y1 INTEGER NOT NULL,                   -- ROI 좌상단 Y 좌표
-                x2 INTEGER NOT NULL,                   -- ROI 우하단 X 좌표
-                y2 INTEGER NOT NULL,                   -- ROI 우하단 Y 좌표
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (camera_id) REFERENCES cameras(id) ON DELETE CASCADE,
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
-            )
-        """)
-        
-        # 이탈 로그 테이블
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                seat_id INTEGER NOT NULL,              -- 이탈 발생 자리 ID
-                start_time TIMESTAMP NOT NULL,         -- 이탈 시작 시간
-                end_time TIMESTAMP,                    -- 이탈 종료 시간 (복귀 시)
-                duration_sec INTEGER,                  -- 이탈 지속 시간 (초)
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (seat_id) REFERENCES seats(id) ON DELETE CASCADE
-            )
-        """)
-        
-        conn.commit()
-        logger.info("데이터베이스 초기화 완료")
-        
-    except sqlite3.Error as e:
-        logger.error(f"데이터베이스 초기화 실패: {e}")
-        raise
-    finally:
-        conn.close()
-
-
-# ============================================
-# 직원(Users) 관련 함수
-# ============================================
-def add_user(name: str, employee_id: Optional[str] = None) -> int:
-    """
-    새로운 직원을 추가합니다.
-    
-    Args:
-        name: 직원 이름
-        employee_id: 사번 (선택)
-    
-    Returns:
-        int: 생성된 직원 ID
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute(
-            "INSERT INTO users (name, employee_id) VALUES (?, ?)",
-            (name, employee_id)
-        )
-        conn.commit()
-        user_id = cursor.lastrowid
-        logger.info(f"직원 추가: {name} (ID: {user_id})")
-        return user_id
-    except sqlite3.IntegrityError:
-        logger.warning(f"중복된 사번: {employee_id}")
-        raise
-    finally:
-        conn.close()
-
-
-def get_all_users() -> List[Dict[str, Any]]:
-    """
-    모든 직원 목록을 조회합니다.
-    
-    Returns:
-        List[Dict]: 직원 정보 리스트
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute("SELECT * FROM users ORDER BY name")
-        return [dict(row) for row in cursor.fetchall()]
-    finally:
-        conn.close()
-
-
-def get_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
-    """
-    ID로 직원 정보를 조회합니다.
-    
-    Args:
-        user_id: 직원 ID
-    
-    Returns:
-        Dict 또는 None: 직원 정보
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute("SELECT * FROM users WHERE id = ?", (user_id,))
-        row = cursor.fetchone()
-        return dict(row) if row else None
-    finally:
-        conn.close()
-
-
-# ============================================
-# 카메라(Cameras) 관련 함수
-# ============================================
-def add_camera(name: str, rtsp_url: str) -> int:
-    """
-    새로운 카메라를 추가합니다.
-    
-    Args:
-        name: 카메라 이름/위치
-        rtsp_url: RTSP 스트림 URL
-    
-    Returns:
-        int: 생성된 카메라 ID
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute(
-            "INSERT INTO cameras (name, rtsp_url) VALUES (?, ?)",
-            (name, rtsp_url)
-        )
-        conn.commit()
-        camera_id = cursor.lastrowid
-        logger.info(f"카메라 추가: {name} (ID: {camera_id})")
-        return camera_id
-    finally:
-        conn.close()
-
-
-def get_all_cameras(active_only: bool = True) -> List[Dict[str, Any]]:
-    """
-    모든 카메라 목록을 조회합니다.
-    
-    Args:
-        active_only: True면 활성 카메라만 조회
-    
-    Returns:
-        List[Dict]: 카메라 정보 리스트
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        if active_only:
-            cursor.execute("SELECT * FROM cameras WHERE status = 'active' ORDER BY id")
+        if self.is_postgres:
+            import psycopg2
+            # Render/Heroku는 postgres:// 사용, psycopg2는 postgresql:// 필요
+            if self.db_url.startswith("postgres://"):
+                self.db_url = self.db_url.replace("postgres://", "postgresql://", 1)
+            print(f"[DB] PostgreSQL 연결: {self.db_url[:30]}...")
         else:
-            cursor.execute("SELECT * FROM cameras ORDER BY id")
-        return [dict(row) for row in cursor.fetchall()]
-    finally:
-        conn.close()
-
-
-def get_camera_by_id(camera_id: int) -> Optional[Dict[str, Any]]:
-    """
-    ID로 카메라 정보를 조회합니다.
+            import sqlite3
+            print(f"[DB] SQLite 연결: {self.db_url}")
+        
+        self.init_db()
     
-    Args:
-        camera_id: 카메라 ID
-    
-    Returns:
-        Dict 또는 None: 카메라 정보
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute("SELECT * FROM cameras WHERE id = ?", (camera_id,))
-        row = cursor.fetchone()
-        return dict(row) if row else None
-    finally:
-        conn.close()
-
-
-def update_camera_status(camera_id: int, status: str) -> None:
-    """
-    카메라 상태를 업데이트합니다.
-    
-    Args:
-        camera_id: 카메라 ID
-        status: 새로운 상태 ('active' 또는 'inactive')
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute(
-            "UPDATE cameras SET status = ? WHERE id = ?",
-            (status, camera_id)
-        )
-        conn.commit()
-        logger.info(f"카메라 상태 변경: ID {camera_id} -> {status}")
-    finally:
-        conn.close()
-
-
-# ============================================
-# ROI/자리(Seats) 관련 함수
-# ============================================
-def add_seat(
-    camera_id: int,
-    x1: int, y1: int,
-    x2: int, y2: int,
-    user_id: Optional[int] = None,
-    seat_name: Optional[str] = None
-) -> int:
-    """
-    새로운 ROI(자리)를 추가합니다.
-    
-    Args:
-        camera_id: 카메라 ID
-        x1, y1: ROI 좌상단 좌표
-        x2, y2: ROI 우하단 좌표
-        user_id: 배정할 직원 ID (선택)
-        seat_name: 자리 이름 (선택)
-    
-    Returns:
-        int: 생성된 자리 ID
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute(
-            """INSERT INTO seats 
-               (camera_id, user_id, seat_name, x1, y1, x2, y2) 
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (camera_id, user_id, seat_name, x1, y1, x2, y2)
-        )
-        conn.commit()
-        seat_id = cursor.lastrowid
-        logger.info(f"ROI 추가: 카메라 {camera_id}, 좌표 ({x1},{y1})-({x2},{y2}) (ID: {seat_id})")
-        return seat_id
-    finally:
-        conn.close()
-
-
-def get_seats_by_camera(camera_id: int) -> List[Dict[str, Any]]:
-    """
-    특정 카메라의 모든 ROI(자리)를 조회합니다.
-    
-    Args:
-        camera_id: 카메라 ID
-    
-    Returns:
-        List[Dict]: ROI 정보 리스트 (직원 이름 포함)
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute("""
-            SELECT s.*, u.name as user_name 
-            FROM seats s 
-            LEFT JOIN users u ON s.user_id = u.id 
-            WHERE s.camera_id = ?
-            ORDER BY s.id
-        """, (camera_id,))
-        return [dict(row) for row in cursor.fetchall()]
-    finally:
-        conn.close()
-
-
-def get_all_seats() -> List[Dict[str, Any]]:
-    """
-    모든 ROI(자리) 목록을 조회합니다.
-    
-    Returns:
-        List[Dict]: 전체 ROI 정보 리스트
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute("""
-            SELECT s.*, c.name as camera_name, u.name as user_name 
-            FROM seats s 
-            LEFT JOIN cameras c ON s.camera_id = c.id
-            LEFT JOIN users u ON s.user_id = u.id 
-            ORDER BY s.camera_id, s.id
-        """)
-        return [dict(row) for row in cursor.fetchall()]
-    finally:
-        conn.close()
-
-
-def delete_seat(seat_id: int) -> None:
-    """
-    ROI(자리)를 삭제합니다.
-    
-    Args:
-        seat_id: 삭제할 자리 ID
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute("DELETE FROM seats WHERE id = ?", (seat_id,))
-        conn.commit()
-        logger.info(f"ROI 삭제: ID {seat_id}")
-    finally:
-        conn.close()
-
-
-def update_seat_user(seat_id: int, user_id: Optional[int]) -> None:
-    """
-    자리에 배정된 직원을 변경합니다.
-    
-    Args:
-        seat_id: 자리 ID
-        user_id: 새로 배정할 직원 ID (None이면 배정 해제)
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute(
-            "UPDATE seats SET user_id = ? WHERE id = ?",
-            (user_id, seat_id)
-        )
-        conn.commit()
-        logger.info(f"자리 배정 변경: 자리 {seat_id} -> 직원 {user_id}")
-    finally:
-        conn.close()
-
-
-# ============================================
-# 이탈 로그(Logs) 관련 함수
-# ============================================
-def insert_absence_log(
-    seat_id: int,
-    start_time: datetime,
-    end_time: Optional[datetime] = None,
-    duration_sec: Optional[int] = None
-) -> int:
-    """
-    이탈 로그를 저장합니다.
-    
-    Args:
-        seat_id: 자리 ID
-        start_time: 이탈 시작 시간
-        end_time: 이탈 종료 시간 (선택)
-        duration_sec: 이탈 지속 시간 (초)
-    
-    Returns:
-        int: 생성된 로그 ID
-    
-    Raises:
-        sqlite3.Error: 3회 재시도 후에도 저장 실패 시
-    """
-    import time
-    
-    max_retries = 3
-    last_error = None
-    
-    for attempt in range(max_retries):
-        conn = None
-        try:
-            conn = get_connection()
-            cursor = conn.cursor()
-            cursor.execute(
-                """INSERT INTO logs 
-                   (seat_id, start_time, end_time, duration_sec) 
-                   VALUES (?, ?, ?, ?)""",
-                (seat_id, start_time.isoformat(), 
-                 end_time.isoformat() if end_time else None, 
-                 duration_sec)
-            )
-            conn.commit()
-            log_id = cursor.lastrowid
-            logger.info(f"이탈 로그 저장: 자리 {seat_id}, 시작 {start_time}, 지속 {duration_sec}초")
-            return log_id
-        except sqlite3.Error as e:
-            last_error = e
-            logger.error(f"이탈 로그 저장 실패 (시도 {attempt + 1}/{max_retries}): {e}")
-            if attempt < max_retries - 1:
-                time.sleep(0.1)  # 재시도 전 짧은 대기
-        finally:
-            if conn:
-                conn.close()
-    
-    # 모든 재시도 실패
-    raise last_error
-
-
-def update_absence_log_end(log_id: int, end_time: datetime, duration_sec: int) -> None:
-    """
-    이탈 로그의 종료 시간을 업데이트합니다.
-    
-    Args:
-        log_id: 로그 ID
-        end_time: 이탈 종료 시간
-        duration_sec: 총 이탈 지속 시간 (초)
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute(
-            "UPDATE logs SET end_time = ?, duration_sec = ? WHERE id = ?",
-            (end_time.isoformat(), duration_sec, log_id)
-        )
-        conn.commit()
-        logger.info(f"이탈 로그 종료 업데이트: ID {log_id}, 종료 {end_time}")
-    finally:
-        conn.close()
-
-
-def get_logs_by_date(date: datetime) -> List[Dict[str, Any]]:
-    """
-    특정 날짜의 이탈 로그를 조회합니다.
-    
-    Args:
-        date: 조회할 날짜
-    
-    Returns:
-        List[Dict]: 이탈 로그 리스트
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    date_str = date.strftime("%Y-%m-%d")
-    
-    try:
-        cursor.execute("""
-            SELECT l.*, s.seat_name, u.name as user_name, c.name as camera_name
-            FROM logs l
-            JOIN seats s ON l.seat_id = s.id
-            LEFT JOIN users u ON s.user_id = u.id
-            LEFT JOIN cameras c ON s.camera_id = c.id
-            WHERE date(l.start_time) = ?
-            ORDER BY l.start_time DESC
-        """, (date_str,))
-        return [dict(row) for row in cursor.fetchall()]
-    finally:
-        conn.close()
-
-
-def get_logs_by_user(user_id: int, limit: int = 100) -> List[Dict[str, Any]]:
-    """
-    특정 직원의 이탈 로그를 조회합니다.
-    
-    Args:
-        user_id: 직원 ID
-        limit: 최대 조회 개수
-    
-    Returns:
-        List[Dict]: 이탈 로그 리스트
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute("""
-            SELECT l.*, s.seat_name, c.name as camera_name
-            FROM logs l
-            JOIN seats s ON l.seat_id = s.id
-            LEFT JOIN cameras c ON s.camera_id = c.id
-            WHERE s.user_id = ?
-            ORDER BY l.start_time DESC
-            LIMIT ?
-        """, (user_id, limit))
-        return [dict(row) for row in cursor.fetchall()]
-    finally:
-        conn.close()
-
-
-# ============================================
-# 유틸리티 함수
-# ============================================
-def get_statistics(date: Optional[datetime] = None) -> Dict[str, Any]:
-    """
-    통계 정보를 조회합니다.
-    
-    Args:
-        date: 특정 날짜 (None이면 전체 기간)
-    
-    Returns:
-        Dict: 통계 정보
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    try:
-        if date:
-            date_str = date.strftime("%Y-%m-%d")
-            cursor.execute("""
-                SELECT 
-                    COUNT(*) as total_logs,
-                    SUM(duration_sec) as total_duration,
-                    AVG(duration_sec) as avg_duration,
-                    MAX(duration_sec) as max_duration
-                FROM logs
-                WHERE date(start_time) = ?
-            """, (date_str,))
+    def get_conn(self):
+        if self.is_postgres:
+            import psycopg2
+            return psycopg2.connect(self.db_url)
         else:
+            import sqlite3
+            return sqlite3.connect(self.db_url, check_same_thread=False)
+    
+    def execute(self, cursor, query: str, params: tuple = None):
+        """DB 종류에 맞게 쿼리 실행 (? -> %s 변환)"""
+        if self.is_postgres:
+            query = query.replace("?", "%s")
+        if params:
+            cursor.execute(query, params)
+        else:
+            cursor.execute(query)
+    
+    def init_db(self):
+        """테이블 생성 및 마이그레이션"""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        
+        if self.is_postgres:
+            # PostgreSQL용 테이블 생성
             cursor.execute("""
-                SELECT 
-                    COUNT(*) as total_logs,
-                    SUM(duration_sec) as total_duration,
-                    AVG(duration_sec) as avg_duration,
-                    MAX(duration_sec) as max_duration
-                FROM logs
+                CREATE TABLE IF NOT EXISTS absence_records (
+                    id SERIAL PRIMARY KEY,
+                    nvr_id TEXT NOT NULL,
+                    channel INTEGER NOT NULL,
+                    location TEXT,
+                    start_time TIMESTAMP NOT NULL,
+                    end_time TIMESTAMP,
+                    duration_seconds INTEGER,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS daily_stats (
+                    id SERIAL PRIMARY KEY,
+                    date DATE NOT NULL,
+                    nvr_id TEXT NOT NULL,
+                    channel INTEGER NOT NULL,
+                    location TEXT,
+                    total_absence_seconds INTEGER DEFAULT 0,
+                    absence_count INTEGER DEFAULT 0,
+                    UNIQUE(date, nvr_id, channel)
+                )
+            """)
+            
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS current_status (
+                    nvr_id TEXT NOT NULL,
+                    channel INTEGER NOT NULL,
+                    is_present BOOLEAN DEFAULT TRUE,
+                    last_seen TIMESTAMP,
+                    absence_start TIMESTAMP,
+                    PRIMARY KEY (nvr_id, channel)
+                )
+            """)
+            
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS employees (
+                    id SERIAL PRIMARY KEY,
+                    nvr_id TEXT NOT NULL,
+                    channel INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    department TEXT,
+                    employee_group TEXT,
+                    x1 INTEGER NOT NULL,
+                    y1 INTEGER NOT NULL,
+                    x2 INTEGER NOT NULL,
+                    y2 INTEGER NOT NULL,
+                    active BOOLEAN DEFAULT TRUE,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+        else:
+            # SQLite용 테이블 생성
+            # employee_group 컬럼 추가 (기존 테이블에 없을 경우)
+            try:
+                cursor.execute("SELECT employee_group FROM employees LIMIT 1")
+            except Exception:
+                try:
+                    cursor.execute("ALTER TABLE employees ADD COLUMN employee_group TEXT")
+                    print("[DB] employee_group 컬럼 추가됨")
+                    conn.commit()
+                except Exception:
+                    pass
+            
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS absence_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    nvr_id TEXT NOT NULL,
+                    channel INTEGER NOT NULL,
+                    location TEXT,
+                    start_time DATETIME NOT NULL,
+                    end_time DATETIME,
+                    duration_seconds INTEGER,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS daily_stats (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date DATE NOT NULL,
+                    nvr_id TEXT NOT NULL,
+                    channel INTEGER NOT NULL,
+                    location TEXT,
+                    total_absence_seconds INTEGER DEFAULT 0,
+                    absence_count INTEGER DEFAULT 0,
+                    UNIQUE(date, nvr_id, channel)
+                )
+            """)
+            
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS current_status (
+                    nvr_id TEXT NOT NULL,
+                    channel INTEGER NOT NULL,
+                    is_present BOOLEAN DEFAULT 1,
+                    last_seen DATETIME,
+                    absence_start DATETIME,
+                    PRIMARY KEY (nvr_id, channel)
+                )
+            """)
+            
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS employees (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    nvr_id TEXT NOT NULL,
+                    channel INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    department TEXT,
+                    employee_group TEXT,
+                    x1 INTEGER NOT NULL,
+                    y1 INTEGER NOT NULL,
+                    x2 INTEGER NOT NULL,
+                    y2 INTEGER NOT NULL,
+                    active BOOLEAN DEFAULT 1,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
             """)
         
+        conn.commit()
+        conn.close()
+    
+    def update_status(self, nvr_id: str, channel: int, is_present: bool, 
+                      location: str = "") -> Optional[Dict]:
+        """
+        상태 업데이트 및 자리비움 기록
+        Returns: 자리비움 종료 시 기록 정보, 아니면 None
+        """
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        now = datetime.now()
+        result = None
+        
+        # 현재 상태 조회
+        self.execute(cursor, """
+            SELECT is_present, absence_start FROM current_status
+            WHERE nvr_id = ? AND channel = ?
+        """, (nvr_id, channel))
         row = cursor.fetchone()
-        return dict(row) if row else {}
-    finally:
+        
+        if row is None:
+            # 첫 기록
+            self.execute(cursor, """
+                INSERT INTO current_status (nvr_id, channel, is_present, last_seen)
+                VALUES (?, ?, ?, ?)
+            """, (nvr_id, channel, is_present, now if is_present else None))
+        else:
+            prev_present, absence_start = row
+            
+            if prev_present and not is_present:
+                # 자리 비움 시작
+                is_present_val = False if self.is_postgres else 0
+                self.execute(cursor, """
+                    UPDATE current_status 
+                    SET is_present = ?, absence_start = ?
+                    WHERE nvr_id = ? AND channel = ?
+                """, (is_present_val, now, nvr_id, channel))
+                
+            elif not prev_present and is_present:
+                # 자리로 복귀
+                if absence_start:
+                    if isinstance(absence_start, str):
+                        absence_start = datetime.fromisoformat(absence_start)
+                    duration = int((now - absence_start).total_seconds())
+                    
+                    # 자리비움 기록 저장
+                    self.execute(cursor, """
+                        INSERT INTO absence_records 
+                        (nvr_id, channel, location, start_time, end_time, duration_seconds)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (nvr_id, channel, location, absence_start, now, duration))
+                    
+                    # 일별 통계 업데이트
+                    today = date.today()
+                    if self.is_postgres:
+                        cursor.execute("""
+                            INSERT INTO daily_stats (date, nvr_id, channel, location, 
+                                                    total_absence_seconds, absence_count)
+                            VALUES (%s, %s, %s, %s, %s, 1)
+                            ON CONFLICT(date, nvr_id, channel) DO UPDATE SET
+                                total_absence_seconds = daily_stats.total_absence_seconds + %s,
+                                absence_count = daily_stats.absence_count + 1
+                        """, (today, nvr_id, channel, location, duration, duration))
+                    else:
+                        cursor.execute("""
+                            INSERT INTO daily_stats (date, nvr_id, channel, location, 
+                                                    total_absence_seconds, absence_count)
+                            VALUES (?, ?, ?, ?, ?, 1)
+                            ON CONFLICT(date, nvr_id, channel) DO UPDATE SET
+                                total_absence_seconds = total_absence_seconds + ?,
+                                absence_count = absence_count + 1
+                        """, (today, nvr_id, channel, location, duration, duration))
+                    
+                    result = {
+                        "nvr_id": nvr_id,
+                        "channel": channel,
+                        "duration": duration,
+                        "start": absence_start,
+                        "end": now
+                    }
+                
+                is_present_val = True if self.is_postgres else 1
+                self.execute(cursor, """
+                    UPDATE current_status 
+                    SET is_present = ?, last_seen = ?, absence_start = NULL
+                    WHERE nvr_id = ? AND channel = ?
+                """, (is_present_val, now, nvr_id, channel))
+            
+            elif is_present:
+                # 계속 자리에 있음 - last_seen 업데이트
+                self.execute(cursor, """
+                    UPDATE current_status SET last_seen = ?
+                    WHERE nvr_id = ? AND channel = ?
+                """, (now, nvr_id, channel))
+        
+        conn.commit()
+        conn.close()
+        return result
+    
+    def get_current_status(self) -> List[Dict]:
+        """현재 모든 채널 상태 조회"""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        self.execute(cursor, """
+            SELECT nvr_id, channel, is_present, last_seen, absence_start
+            FROM current_status ORDER BY nvr_id, channel
+        """)
+        rows = cursor.fetchall()
+        conn.close()
+        
+        return [{
+            "nvr_id": r[0],
+            "channel": r[1],
+            "is_present": bool(r[2]),
+            "last_seen": str(r[3]) if r[3] else None,
+            "absence_start": str(r[4]) if r[4] else None
+        } for r in rows]
+    
+    def get_daily_stats(self, target_date: date = None) -> List[Dict]:
+        """일별 통계 조회"""
+        if target_date is None:
+            target_date = date.today()
+        
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        self.execute(cursor, """
+            SELECT nvr_id, channel, location, total_absence_seconds, absence_count
+            FROM daily_stats WHERE date = ?
+            ORDER BY nvr_id, channel
+        """, (target_date,))
+        rows = cursor.fetchall()
+        conn.close()
+        
+        return [{
+            "nvr_id": r[0],
+            "channel": r[1],
+            "location": r[2],
+            "total_absence_seconds": r[3],
+            "absence_count": r[4],
+            "total_minutes": round(r[3] / 60, 1) if r[3] else 0
+        } for r in rows]
+    
+    def get_absence_history(self, nvr_id: str = None, channel: int = None,
+                           start_date: date = None, end_date: date = None) -> List[Dict]:
+        """자리비움 이력 조회"""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        
+        query = "SELECT * FROM absence_records WHERE 1=1"
+        params = []
+        
+        if nvr_id:
+            query += " AND nvr_id = ?"
+            params.append(nvr_id)
+        if channel:
+            query += " AND channel = ?"
+            params.append(channel)
+        if start_date:
+            if self.is_postgres:
+                query += " AND start_time::date >= ?"
+            else:
+                query += " AND date(start_time) >= ?"
+            params.append(start_date)
+        if end_date:
+            if self.is_postgres:
+                query += " AND start_time::date <= ?"
+            else:
+                query += " AND date(start_time) <= ?"
+            params.append(end_date)
+        
+        query += " ORDER BY start_time DESC LIMIT 100"
+        
+        self.execute(cursor, query, tuple(params) if params else None)
+        rows = cursor.fetchall()
+        conn.close()
+        
+        return [{
+            "id": r[0],
+            "nvr_id": r[1],
+            "channel": r[2],
+            "location": r[3],
+            "start_time": str(r[4]) if r[4] else None,
+            "end_time": str(r[5]) if r[5] else None,
+            "duration_seconds": r[6]
+        } for r in rows]
+
+
+    # ===== 직원 관리 =====
+    
+    def get_all_employees(self, active_only=True) -> List[Dict]:
+        """모든 직원 정보 조회"""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        
+        query = "SELECT * FROM employees"
+        if active_only:
+            active_val = "TRUE" if self.is_postgres else "1"
+            query += f" WHERE active = {active_val}"
+        query += " ORDER BY nvr_id, channel, id"
+        
+        self.execute(cursor, query)
+        rows = cursor.fetchall()
+        conn.close()
+        
+        return [{
+            "id": r[0],
+            "nvr_id": r[1],
+            "channel": r[2],
+            "name": r[3],
+            "department": r[4],
+            "employee_group": r[5],
+            "x1": r[6],
+            "y1": r[7],
+            "x2": r[8],
+            "y2": r[9],
+            "active": bool(r[10]),
+            "created_at": str(r[11]) if r[11] else None,
+            "updated_at": str(r[12]) if r[12] else None
+        } for r in rows]
+    
+    def add_employee(self, nvr_id: str, channel: int, name: str, 
+                    x1: int, y1: int, x2: int, y2: int, department: str = "") -> int:
+        """직원 추가 (같은 이름은 같은 그룹으로)"""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        
+        # 같은 이름의 기존 직원 조회
+        self.execute(cursor, "SELECT employee_group FROM employees WHERE name = ? LIMIT 1", (name,))
+        existing = cursor.fetchone()
+        
+        if existing and existing[0]:
+            employee_group = existing[0]
+        else:
+            # 새 그룹 생성
+            import uuid
+            employee_group = f"group_{uuid.uuid4().hex[:8]}"
+        
+        if self.is_postgres:
+            self.execute(cursor, """
+                INSERT INTO employees (nvr_id, channel, name, department, employee_group, x1, y1, x2, y2, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+            """, (nvr_id, channel, name, department, employee_group, x1, y1, x2, y2, datetime.now()))
+            employee_id = cursor.fetchone()[0]
+        else:
+            self.execute(cursor, """
+                INSERT INTO employees (nvr_id, channel, name, department, employee_group, x1, y1, x2, y2, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (nvr_id, channel, name, department, employee_group, x1, y1, x2, y2, datetime.now()))
+            employee_id = cursor.lastrowid
+        
+        conn.commit()
+        conn.close()
+        
+        return employee_id
+    
+    def update_employee(self, employee_id: int, **kwargs) -> bool:
+        """직원 정보 수정"""
+        allowed_fields = ['nvr_id', 'channel', 'name', 'department', 'employee_group',
+                         'x1', 'y1', 'x2', 'y2', 'active']
+        
+        updates = []
+        values = []
+        
+        for key, value in kwargs.items():
+            if key in allowed_fields:
+                updates.append(f"{key} = ?")
+                values.append(value)
+        
+        if not updates:
+            return False
+        
+        updates.append("updated_at = CURRENT_TIMESTAMP")
+        values.append(employee_id)
+        
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        
+        query = f"UPDATE employees SET {', '.join(updates)} WHERE id = ?"
+        self.execute(cursor, query, tuple(values))
+        
+        affected = cursor.rowcount
+        conn.commit()
+        conn.close()
+        
+        return affected > 0
+    
+    def delete_employee(self, employee_id: int, soft_delete=True) -> bool:
+        """직원 삭제 (기본: soft delete)"""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        
+        if soft_delete:
+            active_val = "FALSE" if self.is_postgres else "0"
+            self.execute(cursor, f"""
+                UPDATE employees SET active = {active_val}, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (employee_id,))
+        else:
+            self.execute(cursor, "DELETE FROM employees WHERE id = ?", (employee_id,))
+        
+        affected = cursor.rowcount
+        conn.commit()
+        conn.close()
+        
+        return affected > 0
+    
+    def get_employees_by_channel(self, nvr_id: str, channel: int) -> List[Dict]:
+        """특정 채널의 직원 목록"""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        
+        active_val = "TRUE" if self.is_postgres else "1"
+        self.execute(cursor, f"""
+            SELECT * FROM employees 
+            WHERE nvr_id = ? AND channel = ? AND active = {active_val}
+            ORDER BY employee_group, id
+        """, (nvr_id, channel))
+        
+        rows = cursor.fetchall()
+        conn.close()
+        
+        return [{
+            "id": r[0],
+            "name": r[3],
+            "department": r[4],
+            "employee_group": r[5],
+            "box": (r[6], r[7], r[8], r[9])
+        } for r in rows]
+    
+    def get_all_employee_rois(self, name: str = None) -> List[Dict]:
+        """직원의 모든 ROI 조회 (여러 채널에 걸쳐있을 수 있음)"""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        
+        active_val = "TRUE" if self.is_postgres else "1"
+        
+        if name:
+            self.execute(cursor, f"""
+                SELECT * FROM employees 
+                WHERE name = ? AND active = {active_val}
+                ORDER BY nvr_id, channel, id
+            """, (name,))
+        else:
+            self.execute(cursor, f"""
+                SELECT * FROM employees 
+                WHERE active = {active_val}
+                ORDER BY name, nvr_id, channel, id
+            """)
+        
+        rows = cursor.fetchall()
+        conn.close()
+        
+        return [{
+            "id": r[0],
+            "nvr_id": r[1],
+            "channel": r[2],
+            "name": r[3],
+            "department": r[4],
+            "employee_group": r[5],
+            "box": (r[6], r[7], r[8], r[9])
+        } for r in rows]
+    
+    def bulk_insert_employees(self, employees: List[Dict]) -> int:
+        """대량 직원 정보 삽입 (CSV 업로드용, 같은 이름은 같은 그룹)"""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        
+        # 이름별 그룹 매핑 생성
+        import uuid
+        name_to_group = {}
+        
+        count = 0
+        for emp in employees:
+            try:
+                name = emp['name']
+                
+                # 이미 매핑된 그룹이 있으면 사용, 없으면 생성
+                if name not in name_to_group:
+                    # 기존 직원 조회
+                    self.execute(cursor, "SELECT employee_group FROM employees WHERE name = ? LIMIT 1", (name,))
+                    existing = cursor.fetchone()
+                    
+                    if existing and existing[0]:
+                        name_to_group[name] = existing[0]
+                    else:
+                        name_to_group[name] = f"group_{uuid.uuid4().hex[:8]}"
+                
+                self.execute(cursor, """
+                    INSERT INTO employees (nvr_id, channel, name, department, employee_group, x1, y1, x2, y2)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    emp['nvr_id'], emp['channel'], name, 
+                    emp.get('department', ''),
+                    name_to_group[name],
+                    emp['x1'], emp['y1'], emp['x2'], emp['y2']
+                ))
+                count += 1
+            except Exception as e:
+                print(f"직원 추가 실패: {emp.get('name', '?')} - {e}")
+        
+        conn.commit()
+        conn.close()
+        
+        return count
+    
+    def clear_all_employees(self):
+        """모든 직원 정보 삭제 (재설정용)"""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        self.execute(cursor, "DELETE FROM employees")
+        conn.commit()
         conn.close()
 
 
-# ============================================
-# 메인 실행 (테스트용)
-# ============================================
 if __name__ == "__main__":
-    # 로깅 설정
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-    )
-    
-    # DB 초기화 테스트
-    print("데이터베이스 초기화 중...")
-    init_db()
-    print("데이터베이스 초기화 완료!")
-    
-    # 테스트 데이터 확인
-    print(f"\n현재 카메라 수: {len(get_all_cameras(active_only=False))}")
-    print(f"현재 직원 수: {len(get_all_users())}")
-    print(f"현재 ROI 수: {len(get_all_seats())}")
+    db = AttendanceDB()
+    print("DB 초기화 완료")

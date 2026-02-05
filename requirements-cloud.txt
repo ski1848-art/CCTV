@@ -1,0 +1,4 @@
+# 클라우드 배포용 (웹 서버만)
+flask>=3.0.0
+gunicorn>=21.0.0
+psycopg2-binary>=2.9.0
