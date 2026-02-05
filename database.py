@@ -35,8 +35,12 @@ def get_connection() -> sqlite3.Connection:
     
     Returns:
         sqlite3.Connection: 데이터베이스 연결 객체
+    
+    Note:
+        - timeout=30.0: 30개 스레드 동시 접근 시 락 대기 (최대 30초)
+        - check_same_thread=False: 멀티스레드 환경에서 안전하게 사용
     """
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row  # 딕셔너리 형태로 결과 반환
     return conn
 
@@ -432,14 +436,20 @@ def insert_absence_log(
     
     Returns:
         int: 생성된 로그 ID
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
     
-    # 재시도 로직 (최대 3회)
+    Raises:
+        sqlite3.Error: 3회 재시도 후에도 저장 실패 시
+    """
+    import time
+    
     max_retries = 3
+    last_error = None
+    
     for attempt in range(max_retries):
+        conn = None
         try:
+            conn = get_connection()
+            cursor = conn.cursor()
             cursor.execute(
                 """INSERT INTO logs 
                    (seat_id, start_time, end_time, duration_sec) 
@@ -453,12 +463,16 @@ def insert_absence_log(
             logger.info(f"이탈 로그 저장: 자리 {seat_id}, 시작 {start_time}, 지속 {duration_sec}초")
             return log_id
         except sqlite3.Error as e:
+            last_error = e
             logger.error(f"이탈 로그 저장 실패 (시도 {attempt + 1}/{max_retries}): {e}")
-            if attempt == max_retries - 1:
-                raise
+            if attempt < max_retries - 1:
+                time.sleep(0.1)  # 재시도 전 짧은 대기
         finally:
-            if attempt == max_retries - 1 or cursor.lastrowid:
+            if conn:
                 conn.close()
+    
+    # 모든 재시도 실패
+    raise last_error
 
 
 def update_absence_log_end(log_id: int, end_time: datetime, duration_sec: int) -> None:

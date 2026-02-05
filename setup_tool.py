@@ -37,7 +37,8 @@ logger = logging.getLogger(__name__)
 # ============================================
 def clear_screen() -> None:
     """콘솔 화면을 지웁니다."""
-    print("\n" * 50)
+    import os
+    os.system('clear' if os.name != 'nt' else 'cls')
 
 
 def print_header(title: str) -> None:

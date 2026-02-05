@@ -207,6 +207,11 @@ class CameraMonitor(threading.Thread):
             # 버퍼 크기 최소화 (최신 프레임 획득)
             self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             
+            # 타임아웃 설정 (OpenCV 4.x 이상)
+            # 연결/읽기 타임아웃: 10초
+            self._cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000)
+            self._cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 10000)
+            
             if self._cap.isOpened():
                 logger.info(f"[{self.camera_name}] RTSP 연결 성공")
                 return True
@@ -425,7 +430,13 @@ class MonitorManager:
         
         # YOLO 모델 사전 로드
         logger.info("YOLO 모델 로드 중...")
-        analyzer.load_model()
+        try:
+            analyzer.load_model()
+            logger.info("YOLO 모델 로드 완료")
+        except Exception as e:
+            logger.error(f"YOLO 모델 로드 실패: {e}")
+            logger.error("ultralytics 패키지 설치 확인: pip install ultralytics")
+            return
         
         # 카메라 목록 로드
         cameras = db.get_all_cameras(active_only=True)
